@@ -764,6 +764,7 @@ async fn make_pair_tls(
     limiter: Limiter,
     acceptor: tokio_rustls::TlsAcceptor,
 ) -> ResultType<()> {
+    bound_send_buffer(&stream);
     let stream = match timeout(TLS_HANDSHAKE_TIMEOUT_MS, acceptor.accept(stream)).await {
         Ok(result) => result?,
         Err(_) => {
@@ -790,6 +791,23 @@ pub(crate) async fn is_blocked(ip: IpAddr) -> bool {
     BLOCKLIST.read().await.get(&ip.to_string()).is_some()
 }
 
+/// 单条 relay 腿的发送缓冲上限。
+///
+/// 内核默认把 `SO_SNDBUF` 自动调到数 MB，`send` 只要把数据塞进这个缓冲就返回，
+/// 于是 relay 自己成了一个几秒深的队列：10 Mbps 链路上 4 MB 缓冲等于 3.2 秒的排队
+/// 延迟，而这正是 TestDelay 看到的“网络抖动”。1 MiB 在 200 ms RTT 下对应约
+/// 40 Mbps 的吞吐上限，覆盖当前最高码率；20 ms RTT 下是 400 Mbps。
+///
+/// 只在 TCP 腿生效；QUIC 腿由 `quic_relay.rs` 的 `send_window` 约束。
+const RELAY_SEND_BUFFER: usize = 1024 * 1024;
+
+fn bound_send_buffer(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    if let Err(err) = sock.set_send_buffer_size(RELAY_SEND_BUFFER) {
+        log::debug!("Failed to bound relay send buffer: {err}");
+    }
+}
+
 async fn make_pair(
     stream: TcpStream,
     mut addr: SocketAddr,
@@ -797,6 +815,7 @@ async fn make_pair(
     limiter: Limiter,
     transport: Transport,
 ) -> ResultType<()> {
+    bound_send_buffer(&stream);
     if transport == Transport::WebSocket {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
         let callback = |req: &Request, response: Response| {
@@ -907,7 +926,9 @@ fn authorize_request(
         stream.close_auth_failed();
         return false;
     }
-    if matches!(transport, Transport::Quic | Transport::Tls) && !is_bot {
+    // QUIC 腿对普通客户端放行：上面的 licence_key 校验已覆盖 TCP 腿的全部认证，
+    // 传输层换成 QUIC 不改变授权边界。TLS 腿仍只给 bot。
+    if matches!(transport, Transport::Tls) && !is_bot {
         log::warn!(
             "Relay {} request from {} is missing bot token",
             transport_name(transport),

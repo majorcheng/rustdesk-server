@@ -94,6 +94,9 @@ impl QuicListener {
         transport.max_concurrent_bidi_streams(1u32.into());
         transport.max_concurrent_uni_streams(0u32.into());
         transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
+        transport.send_window(SEND_WINDOW);
+        transport.stream_receive_window(STREAM_RECEIVE_WINDOW.try_into()?);
+        transport.receive_window(CONNECTION_RECEIVE_WINDOW.try_into()?);
         server_config.transport_config(Arc::new(transport));
         Ok(Self {
             server_config,
@@ -295,6 +298,9 @@ fn client_config(
     transport.keep_alive_interval(Some(KEEP_ALIVE));
     transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
     transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
+    transport.send_window(SEND_WINDOW);
+    transport.stream_receive_window(STREAM_RECEIVE_WINDOW.try_into()?);
+    transport.receive_window(CONNECTION_RECEIVE_WINDOW.try_into()?);
     let mut config = ClientConfig::new(Arc::new(quic));
     config.transport_config(Arc::new(transport));
     Ok(config)
@@ -305,6 +311,17 @@ fn client_config(
 /// 显式设置而不是依赖 quinn 默认值：默认值随版本变化，一旦退化成 0 个包，
 /// QUIC stream 仍然正常，只有 datagram 静默丢失。
 const DATAGRAM_RECV_BUFFER: usize = 1024 * 1024;
+
+/// 应用写入后留在 quinn 里的字节上限。
+///
+/// quinn 默认 10 MB，10 Mbps 链路上等于 8 秒积压，且让对端“一帧在途”的流控失效：
+/// `send` 要写满 10 MB 才阻塞。384 KiB 在 200 ms RTT 下约 15 Mbps，够单路视频；
+/// 需要更高码率时调这里，或者给 relay 加按会话的配额。
+const SEND_WINDOW: u64 = 384 * 1024;
+/// 单流的接收窗口，与发送窗口对称。
+const STREAM_RECEIVE_WINDOW: u64 = 256 * 1024;
+/// 连接级接收窗口，要大于单流窗口，否则单流被连接窗口卡住。
+const CONNECTION_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
 /// relay 转发 datagram 用的独立句柄。
 ///
