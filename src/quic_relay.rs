@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use hbb_common::{
     anyhow,
     base64::{engine::general_purpose::STANDARD, Engine as _},
-    bytes::{Bytes, BytesMut},
+    bytes::Bytes,
     log,
     sha2::{Digest, Sha256},
     sodiumoxide::{self, crypto::auth::hmacsha256},
@@ -94,6 +94,7 @@ impl QuicListener {
         transport.max_concurrent_bidi_streams(1u32.into());
         transport.max_concurrent_uni_streams(0u32.into());
         transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
+        transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
         transport.send_window(SEND_WINDOW);
         transport.stream_receive_window(STREAM_RECEIVE_WINDOW.try_into()?);
         transport.receive_window(CONNECTION_RECEIVE_WINDOW.try_into()?);
@@ -199,7 +200,14 @@ pub(crate) async fn connect_upstream(
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
-        let endpoint = match Endpoint::client(bind) {
+        let endpoint = match bind_client_udp_socket(bind).and_then(|socket| {
+            Endpoint::new(
+                EndpointConfig::default(),
+                None,
+                socket,
+                Arc::new(TokioRuntime),
+            )
+        }) {
             Ok(endpoint) => endpoint,
             Err(err) => {
                 last_error = Some(err.into());
@@ -310,7 +318,14 @@ fn client_config(
 ///
 /// 显式设置而不是依赖 quinn 默认值：默认值随版本变化，一旦退化成 0 个包，
 /// QUIC stream 仍然正常，只有 datagram 静默丢失。
-const DATAGRAM_RECV_BUFFER: usize = 1024 * 1024;
+const DATAGRAM_RECV_BUFFER: usize = 2 * 1024 * 1024;
+const DATAGRAM_SEND_BUFFER: usize = 2 * 1024 * 1024;
+const UDP_BUFFER_TARGETS: [usize; 4] = [
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+];
 
 /// 应用写入后留在 quinn 里的字节上限。
 ///
@@ -334,11 +349,8 @@ pub(crate) struct DatagramHandle {
 
 impl DatagramHandle {
     /// 读一条 datagram。错误保留类型：调用方需要区分连接结束与可恢复错误。
-    pub(crate) async fn recv(&self) -> Result<BytesMut, ConnectionError> {
-        self.connection
-            .read_datagram()
-            .await
-            .map(|bytes| BytesMut::from(&bytes[..]))
+    pub(crate) async fn recv(&self) -> Result<Bytes, ConnectionError> {
+        self.connection.read_datagram().await
     }
 
     /// 发一条 datagram。`TooLarge` 表示协商出的 MTU 与实际不符。
@@ -609,6 +621,37 @@ fn parse_usize(name: &str, default: usize) -> usize {
     crate::common::get_arg(name).parse().unwrap_or(default)
 }
 
+fn configure_udp_socket_buffers(socket: &socket2::Socket) {
+    for &target in &UDP_BUFFER_TARGETS {
+        if socket.set_recv_buffer_size(target).is_ok() {
+            break;
+        }
+    }
+    for &target in &UDP_BUFFER_TARGETS {
+        if socket.set_send_buffer_size(target).is_ok() {
+            break;
+        }
+    }
+    log::debug!(
+        "QUIC relay UDP socket buffers: rcvbuf={:?}, sndbuf={:?}",
+        socket.recv_buffer_size().ok(),
+        socket.send_buffer_size().ok()
+    );
+}
+
+fn bind_client_udp_socket(bind: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let domain = if bind.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+    configure_udp_socket_buffers(&socket);
+    socket.set_nonblocking(true)?;
+    socket.bind(&bind.into())?;
+    Ok(socket.into())
+}
+
 fn bind_udp_socket(bind: Option<IpAddr>, port: u16) -> ResultType<std::net::UdpSocket> {
     let ip = bind.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
     let domain = if ip.is_ipv6() {
@@ -620,6 +663,7 @@ fn bind_udp_socket(bind: Option<IpAddr>, port: u16) -> ResultType<std::net::UdpS
     if ip.is_ipv6() && ip.is_unspecified() {
         socket.set_only_v6(false)?;
     }
+    configure_udp_socket_buffers(&socket);
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::new(ip, port).into())?;
     Ok(socket.into())
@@ -828,6 +872,7 @@ mod tests {
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
         transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
+        transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
         server_config.transport_config(Arc::new(transport));
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
@@ -1359,5 +1404,59 @@ mod ipv6_tests {
 
         listener.abort();
         drop(stream);
+    }
+
+    #[hbb_common::tokio::test]
+    async fn zero_copy_datagram_handle_roundtrip() -> ResultType<()> {
+        let certified = rcgen::generate_simple_self_signed(vec!["relay.local".to_owned()])?;
+        let cert = certified.cert.der().clone();
+        let pin: [u8; 32] = Sha256::digest(cert.as_ref()).into();
+        let key = PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+        let mut crypto = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)?;
+        crypto.alpn_protocols = vec![ALPN.to_vec()];
+        let quic_crypto = QuicServerConfig::try_from(crypto)?;
+        let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut transport = TransportConfig::default();
+        transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?));
+        transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
+        transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+        server_config.transport_config(Arc::new(transport));
+
+        let server_sock = bind_udp_socket(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0)?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_config),
+            server_sock,
+            Arc::new(TokioRuntime),
+        )?;
+        let addr = endpoint.local_addr()?;
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("incoming");
+            let conn = incoming.await.expect("handshake");
+            let dg = DatagramHandle { connection: conn };
+            let got = dg.recv().await.expect("recv datagram");
+            dg.send(got).expect("echo datagram");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let client_sock = bind_client_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+        let client = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            client_sock,
+            Arc::new(TokioRuntime),
+        )?;
+        let cfg = client_config(pin, Arc::new(AtomicBool::new(false)))?;
+        let conn = client.connect_with(cfg, addr, "relay.local")?.await?;
+        let dg = DatagramHandle { connection: conn };
+        let payload = Bytes::from_static(b"zero-copy-quic-datagram-payload");
+        dg.send(payload.clone())?;
+        let echoed = tokio::time::timeout(Duration::from_secs(2), dg.recv()).await??;
+        assert_eq!(echoed, payload);
+
+        server.await.expect("server task");
+        Ok(())
     }
 }

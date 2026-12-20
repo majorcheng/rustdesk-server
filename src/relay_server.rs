@@ -1255,14 +1255,14 @@ pub(crate) async fn relay_pair(
 fn forward_datagram(
     addr: SocketAddr,
     direction: &str,
-    bytes: BytesMut,
+    bytes: Bytes,
     target: Option<&crate::quic_relay::DatagramHandle>,
     logged_too_large: &mut bool,
 ) {
     let Some(target) = target else {
         return;
     };
-    match target.send(bytes.freeze()) {
+    match target.send(bytes) {
         Ok(()) => {}
         Err(SendDatagramError::TooLarge) => {
             if !*logged_too_large {
@@ -1358,7 +1358,7 @@ async fn relay(
             // 用克隆构造 future：select! 会先求值 future 再判 guard，
             // 直接在 future 里 expect 会在 peer_dg 为 None 时 panic。
             res = async {
-                match peer_dg.clone() {
+                match peer_dg.as_ref() {
                     Some(handle) => handle.recv().await,
                     None => std::future::pending().await,
                 }
@@ -1391,7 +1391,7 @@ async fn relay(
                 }
             },
             res = async {
-                match stream_dg.clone() {
+                match stream_dg.as_ref() {
                     Some(handle) => handle.recv().await,
                     None => std::future::pending().await,
                 }
