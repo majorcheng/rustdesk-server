@@ -5,6 +5,10 @@ use crate::federation::{
 use crate::peer::*;
 use crate::registration::{decide, is_rustnet_id, Incoming, RotationPayload};
 use crate::seal::{self, now_ms, Reply, Seal, SealedOutput, SealedRequest, Sessions};
+use crate::udp_signaling::{
+    build_fetch_local_addr, build_punch_hole, build_punch_hole_response, copy_udp_candidates,
+    should_force_symmetric,
+};
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -748,7 +752,9 @@ impl RendezvousServer {
                             .route_for(source_addr, Some(&phs.id))
                             .await
                             .is_some();
-                    if has_route {
+                    let is_local_peer =
+                        !phs.id.is_empty() && self.pm.get_in_memory(&phs.id).await.is_some();
+                    if has_route || is_local_peer {
                         allow_err!(self.handle_hole_sent(phs, addr, Some(reply)).await);
                     }
                 }
@@ -760,7 +766,9 @@ impl RendezvousServer {
                             .route_for(source_addr, Some(&la.id))
                             .await
                             .is_some();
-                    if has_route {
+                    let is_local_peer =
+                        !la.id.is_empty() && self.pm.get_in_memory(&la.id).await.is_some();
+                    if has_route || is_local_peer {
                         allow_err!(self.handle_local_addr(la, addr, Some(reply)).await);
                     }
                 }
@@ -1085,18 +1093,18 @@ impl RendezvousServer {
             &addr_a,
             &addr
         );
+        let is_udp = reply.is_some();
         let route = self.federation.route_for(addr_a, Some(&phs.id)).await;
         if let Some(route) = route {
             let mut msg_out = RendezvousMessage::new();
-            let mut p = PunchHoleResponse {
-                socket_addr: AddrMangle::encode(addr).into(),
-                pk: self.get_pk(&phs.version, phs.id.clone()).await,
-                relay_server: route.source_relay.clone(),
-                ..Default::default()
-            };
-            if let Ok(t) = phs.nat_type.enum_value() {
-                p.set_nat_type(t);
-            }
+            let pk = self.get_pk(&phs.version, phs.id.clone()).await;
+            let p = build_punch_hole_response(
+                phs,
+                AddrMangle::encode(addr).into(),
+                pk,
+                route.source_relay.clone(),
+                is_udp,
+            );
             msg_out.set_punch_hole_response(p);
             self.forward_response(
                 ForwardMessage {
@@ -1114,21 +1122,19 @@ impl RendezvousServer {
             return Ok(());
         }
         let mut msg_out = RendezvousMessage::new();
-        let mut p = PunchHoleResponse {
-            socket_addr: AddrMangle::encode(addr).into(),
-            pk: self.get_pk(&phs.version, phs.id).await,
-            relay_server: phs.relay_server.clone(),
-            ..Default::default()
-        };
-        if let Ok(t) = phs.nat_type.enum_value() {
-            p.set_nat_type(t);
-        }
+        let pk = self.get_pk(&phs.version, phs.id.clone()).await;
+        let relay_server = phs.relay_server.clone();
+        let p = build_punch_hole_response(
+            phs,
+            AddrMangle::encode(addr).into(),
+            pk,
+            relay_server,
+            is_udp,
+        );
         msg_out.set_punch_hole_response(p);
-        if let Some(reply) = reply {
-            reply.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
+        // PunchHoleRequest 仅经 TCP/WS 进入并登记在 tcp_punch；UDP PunchHoleSent 只是为了
+        // 观测被控端 UDP 出口地址，回复必须走控制端的 TCP/WS 连接，同时自然去重 UDP 重传。
+        self.send_to_tcp(msg_out, addr_a).await;
         Ok(())
     }
 
@@ -1154,9 +1160,11 @@ impl RendezvousServer {
                 socket_addr: la.local_addr.clone(),
                 pk: self.get_pk(&la.version, la.id.clone()).await,
                 relay_server: route.source_relay.clone(),
+                socket_addr_v6: la.socket_addr_v6.clone(),
                 ..Default::default()
             };
             p.set_is_local(true);
+            copy_udp_candidates(&la.special_fields, &mut p.special_fields);
             msg_out.set_punch_hole_response(p);
             self.forward_response(
                 ForwardMessage {
@@ -1178,15 +1186,13 @@ impl RendezvousServer {
             socket_addr: la.local_addr.clone(),
             pk: self.get_pk(&la.version, la.id).await,
             relay_server: la.relay_server,
+            socket_addr_v6: la.socket_addr_v6,
             ..Default::default()
         };
         p.set_is_local(true);
+        copy_udp_candidates(&la.special_fields, &mut p.special_fields);
         msg_out.set_punch_hole_response(p);
-        if let Some(reply) = reply {
-            reply.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
+        self.send_to_tcp(msg_out, addr_a).await;
         Ok(())
     }
 
@@ -1198,7 +1204,6 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
-        let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!(
                 "Authentication failed from {} for peer {} - invalid key",
@@ -1212,7 +1217,7 @@ impl RendezvousServer {
             });
             return Ok((msg_out, None));
         }
-        let id = ph.id;
+        let id = ph.id.clone();
         // punch hole request from A, relay to B,
         // check if in same intranet first,
         // fetch local addrs if in same intranet.
@@ -1243,14 +1248,15 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
+            let always_use_relay = ALWAYS_USE_RELAY.load(Ordering::SeqCst);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+            if always_use_relay || (peer_is_lan ^ is_lan) {
                 if peer_is_lan {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
-                ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
+            let force_symmetric = should_force_symmetric(always_use_relay, peer_is_lan, is_lan, &ph);
             let same_intranet: bool = !ws
                 && (peer_is_lan && is_lan || {
                     match (peer_addr, addr) {
@@ -1267,11 +1273,7 @@ impl RendezvousServer {
                     peer_addr,
                     addr
                 );
-                msg_out.set_fetch_local_addr(FetchLocalAddr {
-                    socket_addr,
-                    relay_server,
-                    ..Default::default()
-                });
+                msg_out.set_fetch_local_addr(build_fetch_local_addr(&ph, socket_addr, relay_server));
             } else {
                 log::debug!(
                     "Punch hole {:?} {:?} request from {:?}",
@@ -1279,12 +1281,12 @@ impl RendezvousServer {
                     peer_addr,
                     addr
                 );
-                msg_out.set_punch_hole(PunchHole {
+                msg_out.set_punch_hole(build_punch_hole(
+                    ph,
                     socket_addr,
-                    nat_type: ph.nat_type,
                     relay_server,
-                    ..Default::default()
-                });
+                    force_symmetric,
+                ));
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
@@ -1654,16 +1656,17 @@ impl RendezvousServer {
             }
         }
         let mut msg = RendezvousMessage::new();
-        msg.set_punch_hole(PunchHole {
-            socket_addr: AddrMangle::encode(addr).into(),
-            nat_type: NatType::SYMMETRIC.into(),
-            relay_server: self
-                .federation
-                .relay_for(&target_node)
-                .await
-                .unwrap_or_default(),
-            ..Default::default()
-        });
+        let relay_server = self
+            .federation
+            .relay_for(&target_node)
+            .await
+            .unwrap_or_default();
+        msg.set_punch_hole(build_punch_hole(
+            ph,
+            AddrMangle::encode(addr).into(),
+            relay_server,
+            false,
+        ));
         self.federation
             .send_forward(ForwardMessage {
                 kind: ForwardKind::ToPeer,

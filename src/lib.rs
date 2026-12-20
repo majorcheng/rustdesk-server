@@ -8,4 +8,5 @@ mod federation_directory;
 mod peer;
 mod registration;
 mod seal;
+mod udp_signaling;
 mod version;
