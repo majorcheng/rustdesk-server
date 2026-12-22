@@ -33,6 +33,7 @@ const QUEUE_CAP: usize = 1024;
 /// 信封路径收到的一次请求。内层帧已经解密，握手停在“待写应答”阶段。
 pub struct SealedRequest {
     pub addr: SocketAddr,
+    pub ephemeral: [u8; rn_seal::KEY_LEN],
     pub frame: Frame,
     pub stage: ServerHandshake,
 }
@@ -140,6 +141,8 @@ impl SealState {
                 return;
             }
         }
+        let mut ephemeral = [0u8; rn_seal::KEY_LEN];
+        ephemeral.copy_from_slice(&datagram[..rn_seal::KEY_LEN]);
         let key = self.key.clone();
         let next_key = self.next_key.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -158,10 +161,17 @@ impl SealState {
         .await;
         self.inflight.lock().await.release();
         match result {
-            Ok(Ok((frame, stage))) => match req_tx.try_send(SealedRequest { addr, frame, stage }) {
-                Ok(()) => {}
-                Err(err) => log::debug!("seal request from {} dropped: {}", addr, err),
-            },
+            Ok(Ok((frame, stage))) => {
+                match req_tx.try_send(SealedRequest {
+                    addr,
+                    ephemeral,
+                    frame,
+                    stage,
+                }) {
+                    Ok(()) => {}
+                    Err(err) => log::debug!("seal request from {} dropped: {}", addr, err),
+                }
+            }
             Ok(Err(err)) => log::debug!("seal request from {} dropped: {}", addr, err),
             Err(err) => log::error!("seal worker failed: {}", err),
         }

@@ -968,34 +968,42 @@ impl RendezvousServer {
 
     /// 信封路径：握手与解密由 `seal` 模块完成，这里只做分发与应答封装。
     async fn handle_sealed(&mut self, request: SealedRequest) -> ResultType<()> {
-        let SealedRequest { addr, frame, stage } = request;
+        let SealedRequest {
+            addr,
+            ephemeral,
+            frame,
+            stage,
+        } = request;
         let Ok(parsed) = RendezvousMessage::parse_from_bytes(&frame.body) else {
             return Ok(());
         };
-        let peer_id = match parsed.union.as_ref() {
+        let (peer_id, is_register_pk) = match parsed.union.as_ref() {
             // 信封路径只服务 RustNet 节点；原版客户端没有信封实现。
             Some(rendezvous_message::Union::RegisterPeer(rp)) if is_rustnet_id(&rp.id) => {
-                Some(rp.id.clone())
+                (Some(rp.id.clone()), false)
             }
             Some(rendezvous_message::Union::RegisterPk(rk)) if is_rustnet_id(&rk.id) => {
-                Some(rk.id.clone())
+                (Some(rk.id.clone()), true)
             }
-            Some(rendezvous_message::Union::TestNatRequest(_)) => None,
+            Some(rendezvous_message::Union::TestNatRequest(_)) => (None, false),
             // 信封路径只承载注册与 NAT 测试，其余消息静默丢弃。
             _ => return Ok(()),
         };
-        let now = now_ms();
+        let now = std::time::Instant::now();
         {
             let mut sessions = self.sessions.lock().await;
             sessions.expire(now);
             if frame.ack != [0u8; 8] {
                 sessions.confirm(addr, &frame.ack);
             }
-        }
-        if let Some(id) = peer_id.as_deref() {
-            if !self.sessions.lock().await.advance_ts(id, frame.ts_ms, now) {
-                log::debug!("sealed request from {} rejected: stale timestamp", addr);
-                return Ok(());
+            if let Some(id) = peer_id.as_deref() {
+                if !sessions.accept_request(id, ephemeral, frame.ts_ms, is_register_pk, now) {
+                    log::debug!(
+                        "sealed request from {} rejected: replay or stale timestamp",
+                        addr
+                    );
+                    return Ok(());
+                }
             }
         }
         let mut reply = Reply::sealed(self.sessions.clone(), self.sealed_out.clone());
@@ -1013,7 +1021,7 @@ impl RendezvousServer {
                 self.sessions
                     .lock()
                     .await
-                    .install(id, addr, frame.req_seq, frame.ts_ms, keys);
+                    .install(id, addr, frame.req_seq, frame.ts_ms, keys, now);
             }
         }
         out.remove(0);
